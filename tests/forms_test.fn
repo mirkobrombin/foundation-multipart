@@ -1,0 +1,117 @@
+package multipart
+
+import octets
+import std.format
+import std.fs
+import std.text
+import vec
+
+// Reads the words of a line.
+fn wordsOf(line octets.Octets) vec.Vec<String> {
+    var out = vec.New<String>()
+    var from usize = 0
+    while from < line.Len() {
+        var end = from
+        while end < line.Len() && line.At(end) != 32 {
+            end += 1
+        }
+        out.Push(textOr(line.Part(from, end), ""))
+        from = end + 1
+    }
+    out
+}
+
+fn written(data octets.Octets) String {
+    if data.IsEmpty() return "."
+    data.Hex()
+}
+
+fn least(left usize, right usize) usize {
+    left if left < right else right
+}
+
+// Reads a form in pieces of some size, and writes what is in it as the file
+// does.
+fn found(body octets.Octets, size usize) String {
+    const started = NewReader("multipart/form-data; boundary=bound") else {
+        return " no reader"
+    }
+    var reader = started
+    var out = ""
+    var data = octets.New()
+    var hasPart = false
+    var at usize = 0
+    while true {
+        const event = reader.Next() else {
+            return " -"
+        }
+        match event {
+            More: {
+                if at == body.Len() return " -"
+                const end = least(at + size, body.Len())
+                reader.Write(body.Part(at, end))
+                at = end
+            }
+            Data(part): {
+                expect(!part.IsEmpty())
+                data.Add(part)
+            }
+            Part(part): {
+                if hasPart {
+                    out += " " + written(data)
+                }
+                data = octets.New()
+                hasPart = true
+                out += " " + written(octets.FromText(part.Name)) + " "
+                out += written(octets.FromText(part.FileName))
+            }
+            End: {
+                break
+            }
+        }
+    }
+    expect(reader.IsEnded())
+    if hasPart {
+        out += " " + written(data)
+    }
+    out
+}
+
+test "forms are read as Go does" {
+    const file = fs.ReadBytesSync("testdata/forms.txt", 4194304) else {
+        panic("cannot read the forms")
+    }
+    const all = octets.FromBytes(file)
+    var from usize = 0
+    var seen = 0
+    while from < all.Len() {
+        const end = all.Find(10, from) else {
+            panic("the forms are cut short")
+        }
+        const words = wordsOf(all.Part(from, end))
+        from = end + 1
+        seen += 1
+        var right = ""
+        var body = octets.New()
+        words.Each(fn(at usize, word String) void capture(&right, &body) {
+            if at > 0 {
+                right += " " + text.Copy(word)
+                return
+            }
+            if word == "." return
+            const data = octets.FromHex(word) else {
+                panic("not hexadecimal")
+            }
+            body = data
+        })
+        const sizes [6]usize = [1, 2, 3, 7, 40, 100000]
+        for size in sizes {
+            if found(body, size) != right {
+                panic(body.Hex() + " in pieces of " +
+                    format.U64(u64.From(size)) + "\n" +
+                    found(body, size) + "\nnot\n" + right)
+            }
+        }
+    }
+    expect(seen == 700)
+}

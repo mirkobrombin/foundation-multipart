@@ -1,0 +1,24 @@
+multipart/form-data; boundary=------------------------wBc4CN17Xh1nxb1mfuhu16
+--------------------------wBc4CN17Xh1nxb1mfuhu16
+Content-Disposition: form-data; name="title"
+
+Perché no?
+--------------------------wBc4CN17Xh1nxb1mfuhu16
+Content-Disposition: form-data; name="odd %22n%22"
+
+1
+--------------------------wBc4CN17Xh1nxb1mfuhu16
+Content-Disposition: form-data; name="file"; filename="a %22b%22.txt"
+Content-Type: text/plain
+
+line one
+--x
+
+--------------------------wBc4CN17Xh1nxb1mfuhu16
+Content-Disposition: form-data; name="raw"; filename="x\y.bin"
+Content-Type: text/plain
+
+line one
+--x
+
+--------------------------wBc4CN17Xh1nxb1mfuhu16--

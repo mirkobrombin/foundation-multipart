@@ -1,0 +1,103 @@
+package multipart
+
+import octets
+import std.text
+import vec
+
+// A part with its whole content.
+struct Entry {
+    // Holds what the head of the part tells.
+    Part Part
+    // Holds the content.
+    Data octets.Octets
+
+    // Returns the same part again.
+    fn Copy(self) Entry {
+        Entry { Part = self.Part.Copy() Data = self.Data.Copy() }
+    }
+}
+
+// A form that was read as a whole.
+struct Form {
+    // Holds the parts in the order in which they came.
+    Entries vec.Vec<Entry>
+
+    // Returns the text of the first field of a name that is no file.
+    fn Value(self, name String) Option<String> {
+        self.Values(name).At(0, text.Copy)
+    }
+
+    // Returns the texts of all fields of a name that are no files.
+    fn Values(self, name String) vec.Vec<String> {
+        var out = vec.New<String>()
+        self.Entries.Each(
+            fn(at usize, entry Entry) void capture(name, &out) {
+                const isIt = text.Equal(entry.Part.Name, name)
+                if !isIt || entry.Part.IsFile return
+                const value = entry.Data.Text() else {
+                    return
+                }
+                out.Push($value)
+            }
+        )
+        out
+    }
+
+    // Returns the first file of a name.
+    fn File(self, name String) Option<Entry> {
+        self.Files(name).At(0, fn(entry Entry) Entry {
+            entry.Copy()
+        })
+    }
+
+    // Returns all files of a name.
+    fn Files(self, name String) vec.Vec<Entry> {
+        var out = vec.New<Entry>()
+        self.Entries.Each(
+            fn(at usize, entry Entry) void capture(name, &out) {
+                const isIt = text.Equal(entry.Part.Name, name)
+                if isIt && entry.Part.IsFile {
+                    out.Push(entry.Copy())
+                }
+            }
+        )
+        out
+    }
+}
+
+// Reads a whole form. For large files use `NewReader`, which does not hold them
+// in memory.
+fn Parse(kind String, body octets.Octets) Result<Form, String> {
+    const started = NewReader(kind) else reason {
+        return .Err(reason)
+    }
+    var reader = started
+    reader.Write(body)
+    var entries = vec.New<Entry>()
+    while true {
+        const event = reader.Next() else reason {
+            return .Err(reason)
+        }
+        match event {
+            More: {
+                return .Err("the form is cut short")
+            }
+            End: {
+                break
+            }
+            Part(part): {
+                const data = octets.New()
+                entries.Push(Entry { Part = part.Copy() Data = data })
+            }
+            Data(data): addTo(&entries, data)
+        }
+    }
+    .Ok(Form { Entries = entries })
+}
+
+fn addTo(&entries vec.Vec<Entry>, data octets.Octets) void {
+    const last = entries.Len() - 1
+    discard entries.Edit(last, fn(&entry Entry) void capture(data) {
+        entry.Data.Add(data)
+    })
+}

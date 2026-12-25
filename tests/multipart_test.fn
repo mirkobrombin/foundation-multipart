@@ -1,0 +1,171 @@
+package multipart
+
+import octets
+import std.fs
+import std.text
+import vec
+
+fn formOf(body String) Form {
+    match Parse("multipart/form-data; boundary=b", octets.FromText(body)) {
+        Ok(form): Form { Entries = copied(form) }
+        Err(reason): panic(reason)
+    }
+}
+
+fn copied(form Form) vec.Vec<Entry> {
+    var out = vec.New<Entry>()
+    form.Entries.Each(fn(at usize, entry Entry) void capture(&out) {
+        out.Push(entry.Copy())
+    })
+    out
+}
+
+fn faultOf(kind String, body String) String {
+    match Parse(kind, octets.FromText(body)) {
+        Ok(form): ""
+        Err(reason): text.Copy(reason)
+    }
+}
+
+fn valueOf(form Form, name String) String {
+    const out = form.Value(name) else {
+        return "none"
+    }
+    out
+}
+
+fn one(disposition String) String {
+    "--b\r\nContent-Disposition: " + text.Copy(disposition) +
+        "\r\n\r\nx\r\n--b--"
+}
+
+test "a written form is read" {
+    const writer = NewWriter()
+    var body = writer.Field("name", "Perché \"no\"?\r\n")
+    body.Add(writer.Field("odd \"name\"\r\n", ""))
+    const data = octets.FromText("\r\n--form\r\n")
+    body.Add(writer.File("file", "a \"b\" è.txt", "text/plain", data))
+    body.Add(writer.File("file", "", "x\r\nEvil: 1", octets.New()))
+    body.Add(writer.Finish())
+    const form = Parse(writer.Type(), body) else reason {
+        panic(reason)
+    }
+    expect(valueOf(form, "name") == "Perché \"no\"?\r\n")
+    expect(valueOf(form, "odd \"name\"\r\n") == "")
+    expect(valueOf(form, "file") == "none")
+    const file = form.File("file") else {
+        panic("no file")
+    }
+    expect(file.Part.FileName == "a \"b\" è.txt" && file.Data.Equal(data))
+    expect(file.Part.Type == "text/plain" && form.Files("file").Len() == 2)
+    expect(NewWriter().Type() != NewWriter().Type())
+}
+
+test "heads are read" {
+    const form = formOf("--b\r\nContent-Disposition: form-data; name=a; " +
+        "filename=\"C:\\dir\\x.png\"\r\nX-Note:  hi \r\n\r\n1\r\n--b--")
+    const file = form.File("a") else {
+        panic("no file")
+    }
+    expect(file.Part.FileName == "C:\\dir\\x.png")
+    expect(file.Part.Type == "application/octet-stream")
+    const note = file.Part.Header("x-NOTE") else {
+        panic("no line")
+    }
+    expect(note == "hi" && file.Part.Header("x").IsNone())
+    const safe = file.Part.SafeName() else {
+        panic("no name")
+    }
+    expect(safe == "x.png")
+}
+
+test "names of files cannot leave their folder" {
+    const names = ["..", "/", "a/..", "a\\..", "", ".", "x/\t"]
+    for name in names {
+        const body = one("form-data; name=a; filename=\"" + name + "\"")
+        const file = formOf(body).File("a") else {
+            panic("no file")
+        }
+        expect(file.Part.SafeName().IsNone())
+    }
+}
+
+test "bad forms are refused" {
+    const kind = "multipart/form-data; boundary=b"
+    const heads = [
+        "form-data", "attachment; name=a", "form-data; name",
+        "form-data; name=\"a", "form-data; name=a; name=b",
+        "form-data; name=a b", "form-data; name=", "form-data; =a"
+    ]
+    for head in heads {
+        expect(faultOf(kind, one(head)) != "")
+    }
+    expect(faultOf(kind, one("form-data; name=a;")) == "")
+    expect(faultOf(kind, one("form-data; name=a\r\nX")) != "")
+    expect(faultOf(kind, one("form-data; name=a\r\nX : 1")) != "")
+    expect(faultOf(kind, one("form-data; name=a\r\nX: 1\r\nx: 2")) != "")
+    expect(faultOf(kind, "") == "the form is cut short")
+    expect(faultOf(kind, "--b--") == "")
+}
+
+test "the type is checked" {
+    expect(faultOf("MULTIPART/form-data;boundary=\"b\"", "--b--") == "")
+    const kinds = [
+        "text/plain; boundary=b", "multipart/form-data", "",
+        "multipart/form-data; boundary=\"\"",
+        "multipart/form-data; boundary=a; boundary=b"
+    ]
+    for kind in kinds {
+        expect(faultOf(kind, "--b--") != "")
+    }
+}
+
+test "limits hold" {
+    const started = NewReader("multipart/form-data; boundary=b") else reason {
+        panic(reason)
+    }
+    var reader = started
+    reader.MostParts = 0
+    reader.Write(octets.FromText(one("form-data; name=a")))
+    match reader.Next() {
+        Ok(event): panic("too many parts")
+        Err(reason): expect(reason == "there are too many parts")
+    }
+    const again = NewReader("multipart/form-data; boundary=b") else reason {
+        panic(reason)
+    }
+    var other = again
+    other.MostHead = 100
+    var long = octets.FromText("--b\r\n")
+    long.Resize(200, 65)
+    other.Write(long)
+    match other.Next() {
+        Ok(event): panic("a head without end")
+        Err(reason): expect(reason == "the head of a part is too long")
+    }
+}
+
+test "a form of curl is read" {
+    const file = fs.ReadBytesSync("testdata/curl.bin", 65536) else {
+        panic("cannot read the form")
+    }
+    const all = octets.FromBytes(file)
+    const end = all.Find(10, 0) else {
+        panic("no type")
+    }
+    const kind = textOr(all.Part(0, end), "")
+    const form = Parse(kind, all.Part(end + 1, all.Len())) else reason {
+        panic(reason)
+    }
+    expect(valueOf(form, "title") == "Perché no?")
+    expect(valueOf(form, "odd \"n\"") == "1")
+    const plain = form.File("file") else {
+        panic("no file")
+    }
+    expect(plain.Part.FileName == "a \"b\".txt")
+    expect(plain.Part.Type == "text/plain" && plain.Data.Len() == 15)
+    const raw = form.File("raw") else {
+        panic("no file")
+    }
+    expect(raw.Part.FileName == "x\\y.bin" && raw.Data.Equal(plain.Data))
+}

@@ -1,0 +1,401 @@
+package multipart
+
+import octets
+import std.text
+import vec
+
+// One line of the head of a part.
+struct line {
+    name String
+    value String
+
+    fn copy(self) line {
+        line { name = text.Copy(self.name) value = text.Copy(self.value) }
+    }
+}
+
+// What the head of a part tells.
+struct Part {
+    // Holds the name of the field.
+    Name String
+    // Holds the name of the file as the sender wrote it. Never use it as a
+    // path, and see `SafeName`.
+    FileName String
+    // Tells whether the part is a file.
+    IsFile bool
+    // Holds the type of the content, such as `image/png`.
+    Type String
+    lines vec.Vec<line>
+
+    // Returns a line of the head by its name.
+    fn Header(self, name String) Option<String> {
+        const wanted = lowered(name)
+        var out Option<String> = .None
+        self.lines.Each(fn(at usize, line line) void capture(wanted, &out) {
+            if text.Equal(line.name, wanted) {
+                out = .Some(text.Copy(line.value))
+            }
+        })
+        out
+    }
+
+    // Returns the name of the file without folders and control characters.
+    // Returns nothing when that leaves no name.
+    fn SafeName(self) Option<String> {
+        const name = octets.FromText(self.FileName)
+        var out = octets.New()
+        var at usize = 0
+        while at < name.Len() {
+            const code = name.At(at)
+            if code == 47 || code == 92 {
+                out.Clear()
+            } else {
+                if code >= 32 && code != 127 {
+                    out.Push(code)
+                }
+            }
+            at += 1
+        }
+        const safe = out.Text() else {
+            return .None
+        }
+        if safe == "" || safe == "." || safe == ".." return .None
+        .Some(safe)
+    }
+
+    // Returns the same head again.
+    fn Copy(self) Part {
+        var lines = vec.New<line>()
+        self.lines.Each(fn(at usize, line line) void capture(&lines) {
+            lines.Push(line.copy())
+        })
+        Part {
+            Name = text.Copy(self.Name)
+            FileName = text.Copy(self.FileName)
+            IsFile = self.IsFile
+            Type = text.Copy(self.Type)
+            lines = lines
+        }
+    }
+}
+
+fn lowered(value String) String {
+    var data = octets.FromText(value)
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code >= 65 && code <= 90 {
+            data.Set(at, code + 32)
+        }
+        at += 1
+    }
+    textOr(data, value)
+}
+
+fn textOr(data octets.Octets, other String) String {
+    const out = data.Text() else {
+        return text.Copy(other)
+    }
+    out
+}
+
+fn isBlank(code u64) bool {
+    code == 32 || code == 9
+}
+
+fn trimmed(data octets.Octets, from usize, end usize) octets.Octets {
+    var first = from
+    var last = end
+    while first < last && isBlank(data.At(first)) {
+        first += 1
+    }
+    while last > first && isBlank(data.At(last - 1)) {
+        last -= 1
+    }
+    data.Part(first, last)
+}
+
+// Tells whether a character may stand in a name that has no quotes.
+fn isToken(code u64) bool {
+    if code <= 32 || code >= 127 return false
+    const marks = octets.FromText("()<>@,;:\\\"/[]?={}")
+    marks.Find(code, 0).IsNone()
+}
+
+fn isName(data octets.Octets) bool {
+    var at usize = 0
+    while at < data.Len() {
+        if !isToken(data.At(at)) return false
+        at += 1
+    }
+    at > 0
+}
+
+// Reads the parameters after the first word of a value, such as the name in
+// `form-data; name="a"`.
+struct parameters {
+    data octets.Octets
+    at usize
+
+    fn skipBlanks(&self) void {
+        while self.at < self.data.Len() && isBlank(self.data.At(self.at)) {
+            self.at += 1
+        }
+    }
+
+    fn token(&self) octets.Octets {
+        const from = self.at
+        while self.at < self.data.Len() && isToken(self.data.At(self.at)) {
+            self.at += 1
+        }
+        self.data.Part(from, self.at)
+    }
+
+    fn takes(&self, code u64) bool {
+        if self.at >= self.data.Len() return false
+        if self.data.At(self.at) != code return false
+        self.at += 1
+        true
+    }
+
+    // Reads a value in quotes. A backslash only counts before a quote or
+    // another one, for some senders write whole paths of Windows.
+    fn quoted(&self) Option<octets.Octets> {
+        var out = octets.New()
+        while self.at < self.data.Len() {
+            const code = self.data.At(self.at)
+            self.at += 1
+            if code == 34 return .Some(out)
+            if code == 92 && self.at < self.data.Len() {
+                const next = self.data.At(self.at)
+                if next == 34 || next == 92 {
+                    out.Push(next)
+                    self.at += 1
+                    continue
+                }
+            }
+            out.Push(code)
+        }
+        .None
+    }
+
+    // Reads the next parameter. A name without text stands for the end.
+    fn next(&self) Result<line, String> {
+        self.skipBlanks()
+        while self.takes(59) {
+            self.skipBlanks()
+        }
+        if self.at == self.data.Len() {
+            return .Ok(line { name = "" value = "" })
+        }
+        const name = self.token()
+        if name.IsEmpty() || !self.takes(61) {
+            return .Err("a parameter is not right")
+        }
+        const value = self.value() else {
+            return .Err("a parameter is not right")
+        }
+        self.skipBlanks()
+        if self.at < self.data.Len() && self.data.At(self.at) != 59 {
+            return .Err("a parameter is not right")
+        }
+        const written = value.Text() else {
+            return .Err("a parameter is not UTF-8")
+        }
+        .Ok(line { name = lowered(textOr(name, "")) value = written })
+    }
+
+    fn value(&self) Option<octets.Octets> {
+        if self.takes(34) return self.quoted()
+        const out = self.token()
+        if out.IsEmpty() return .None
+        .Some(out)
+    }
+}
+
+// The first word of a value and its parameters.
+struct value {
+    word String
+    parameters vec.Vec<line>
+
+    fn find(self, name String) Option<String> {
+        var out Option<String> = .None
+        self.parameters.Each(
+            fn(at usize, line line) void capture(name, &out) {
+                if text.Equal(line.name, name) {
+                    out = .Some(text.Copy(line.value))
+                }
+            }
+        )
+        out
+    }
+}
+
+fn readValue(source String) Result<value, String> {
+    const data = octets.FromText(source)
+    var end usize = 0
+    while end < data.Len() && data.At(end) != 59 {
+        end += 1
+    }
+    const word = trimmed(data, 0, end)
+    var all = vec.New<line>()
+    var rest = parameters { data = data.Copy() at = end }
+    while true {
+        const one = rest.next() else reason {
+            return .Err(reason)
+        }
+        if one.name == "" {
+            break
+        }
+        // Two names for one part are a trick to get past a check.
+        if hasLine(all, one.name) {
+            return .Err("a parameter is there twice")
+        }
+        all.Push($one)
+    }
+    .Ok(value { word = lowered(textOr(word, "")) parameters = all })
+}
+
+fn hasLine(all vec.Vec<line>, name String) bool {
+    var out = false
+    all.Each(fn(at usize, line line) void capture(name, &out) {
+        if text.Equal(line.name, name) {
+            out = true
+        }
+    })
+    out
+}
+
+// Turns back the three signs that browsers write in another way.
+fn unescaped(value String) String {
+    const data = octets.FromText(value)
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const code = signAt(data, at)
+        if code == 0 {
+            out.Push(data.At(at))
+            at += 1
+        } else {
+            out.Push(code)
+            at += 3
+        }
+    }
+    textOr(out, value)
+}
+
+fn signAt(data octets.Octets, at usize) u64 {
+    if data.At(at) != 37 || at + 3 > data.Len() return 0
+    const written = textOr(data.Part(at, at + 3), "")
+    if written == "%22" return 34
+    if written == "%0D" return 13
+    if written == "%0A" return 10
+    0
+}
+
+fn escaped(value String) String {
+    const data = octets.FromText(value)
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code == 34 {
+            out.AddText("%22")
+        }
+        if code == 13 {
+            out.AddText("%0D")
+        }
+        if code == 10 {
+            out.AddText("%0A")
+        }
+        if code != 34 && code != 13 && code != 10 {
+            out.Push(code)
+        }
+        at += 1
+    }
+    textOr(out, "")
+}
+
+// Reads the lines of a head, which each end with a line break.
+fn readLines(data octets.Octets) Result<vec.Vec<line>, String> {
+    var out = vec.New<line>()
+    const ending = octets.FromText("\r\n")
+    var from usize = 0
+    while from < data.Len() {
+        const end = data.FindPart(ending, from) else {
+            return .Err("a line of a head has no end")
+        }
+        const colon = data.Find(58, from) else {
+            return .Err("a line of a head is not right")
+        }
+        if colon > end || !isName(data.Part(from, colon)) {
+            return .Err("a line of a head is not right")
+        }
+        const value = trimmed(data, colon + 1, end)
+        if hasControls(value) return .Err("a line of a head is not right")
+        const written = value.Text() else {
+            return .Err("a line of a head is not UTF-8")
+        }
+        const name = lowered(textOr(data.Part(from, colon), ""))
+        if hasLine(out, name) return .Err("a line of a head is there twice")
+        out.Push(line { name = name value = written })
+        from = end + 2
+    }
+    .Ok(out)
+}
+
+fn hasControls(data octets.Octets) bool {
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if (code < 32 && code != 9) || code == 127 return true
+        at += 1
+    }
+    false
+}
+
+fn partOf(data octets.Octets) Result<Part, String> {
+    const lines = readLines(data) else reason {
+        return .Err(reason)
+    }
+    var out = Part {
+        Name = ""
+        FileName = ""
+        IsFile = false
+        Type = "text/plain"
+        lines = lines
+    }
+    const written = out.Header("content-disposition") else {
+        return .Err("a part has no name")
+    }
+    const value = readValue(written) else reason {
+        return .Err(reason)
+    }
+    const name = value.find("name") else {
+        return .Err("a part has no name")
+    }
+    if value.word != "form-data" return .Err("a part has no name")
+    out.Name = unescaped(name)
+    out.name(value)
+    .Ok(out)
+}
+
+methods Part {
+    // Takes over the name of the file and the type.
+    fn name(&self, value value) void {
+        match value.find("filename") {
+            Some(name): {
+                self.FileName = unescaped(name)
+                self.IsFile = true
+                self.Type = "application/octet-stream"
+            }
+            None: {}
+        }
+        match self.Header("content-type") {
+            Some(kind): {
+                self.Type = kind
+            }
+            None: {}
+        }
+    }
+}

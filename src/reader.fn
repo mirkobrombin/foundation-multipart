@@ -1,0 +1,207 @@
+package multipart
+
+import octets
+import std.text
+
+// What comes next in a form.
+enum Event {
+    // Tells that more of the form must be written first.
+    More
+    // Starts a part. Its content follows.
+    Part(Part)
+    // Holds the next bytes of the content of the part.
+    Data(octets.Octets)
+    // Ends the form.
+    End
+}
+
+enum place {
+    before
+    head
+    content
+    after
+}
+
+// Reads a form that comes in pieces, without holding more of it than needed.
+struct Reader {
+    // Holds how many parts a form may have. It is 1000 at first.
+    MostParts u64
+    // Holds how many bytes the head of a part may have. It is 16384 at first.
+    MostHead usize
+    border octets.Octets
+    waiting octets.Octets
+    at usize
+    place place
+    // Tells whether the line break before a content is still waiting.
+    isStart bool
+    parts u64
+
+    // Gives the reader the next piece of the form.
+    fn Write(&self, data octets.Octets) void {
+        if self.at > 0 {
+            self.waiting = self.waiting.Part(self.at, self.waiting.Len())
+            self.at = 0
+        }
+        self.waiting.Add(data)
+    }
+
+    // Tells whether the whole form was read. A form that stops before is cut
+    // short.
+    fn IsEnded(self) bool {
+        self.place == .after
+    }
+
+    // Returns what comes next. After a mistake the form must be given up.
+    fn Next(&self) Result<Event, String> {
+        match self.place {
+            before: self.nextContent()
+            head: self.nextHead()
+            content: self.nextContent()
+            after: .Ok(.End)
+        }
+    }
+
+    fn nextHead(&self) Result<Event, String> {
+        const ending = octets.FromText("\r\n\r\n")
+        // The line break before the head belongs to the border, so that an
+        // empty head is found too.
+        const found = self.waiting.FindPart(ending, self.at)
+        const end = found else {
+            if self.waiting.Len() - self.at > self.MostHead + 4 {
+                return .Err("the head of a part is too long")
+            }
+            return .Ok(.More)
+        }
+        if end - self.at > self.MostHead {
+            return .Err("the head of a part is too long")
+        }
+        if self.parts == self.MostParts return .Err("there are too many parts")
+        const head = self.waiting.Part(self.at + 2, end + 2)
+        const part = partOf(head) else reason {
+            return .Err(reason)
+        }
+        self.parts += 1
+        // The line break stays, for it starts the next border when the content
+        // is empty.
+        self.at = end + 2
+        self.isStart = true
+        self.place = .content
+        .Ok(.Part(part))
+    }
+
+    // Returns the content up to the next border, or passes over it when it
+    // stands before the first part.
+    fn nextContent(&self) Result<Event, String> {
+        var from = self.at
+        const start = self.at + 2 if self.isStart else self.at
+        while true {
+            const found = self.waiting.FindPart(self.border, from)
+            const end = found else {
+                break
+            }
+            const after = borderAt(self.waiting, end + self.border.Len())
+            if after.kind == .none {
+                from = end + 1
+                continue
+            }
+            const hasData = end > start && self.place == .content
+            if hasData return .Ok(self.take(start, end))
+            if after.kind == .cut {
+                if end > self.at {
+                    self.at = end
+                    self.isStart = false
+                }
+                return .Ok(.More)
+            }
+            self.at = after.end
+            if after.kind == .last {
+                self.place = .after
+                return .Ok(.End)
+            }
+            self.place = .head
+            return self.nextHead()
+        }
+        // The last bytes may be the start of a border.
+        const size = self.waiting.Len()
+        const kept = self.border.Len() - 1
+        if size <= start + kept return .Ok(.More)
+        .Ok(self.take(start, size - kept))
+    }
+
+    fn take(&self, start usize, end usize) Event {
+        self.at = end
+        if self.place == .before return .More
+        self.isStart = false
+        .Data(self.waiting.Part(start, end))
+    }
+}
+
+enum borderKind {
+    // Is no border, only something that starts like one.
+    none
+    // Tells that the bytes that follow are not there yet.
+    cut
+    part
+    last
+}
+
+struct border {
+    kind borderKind
+    end usize
+}
+
+// Reads what follows the letters of a border.
+fn borderAt(data octets.Octets, from usize) border {
+    if data.Holds(octets.FromText("--"), from) {
+        return border { kind = .last end = from + 2 }
+    }
+    var at = from
+    while at < data.Len() && isBlank(data.At(at)) {
+        at += 1
+    }
+    if data.Holds(octets.FromText("\r\n"), at) {
+        return border { kind = .part end = at }
+    }
+    if at - from > 1000 return border { kind = .none end = at }
+    const isCut = at == data.Len() || (at + 1 == data.Len() &&
+        (data.At(at) == 13 || (at == from && data.At(at) == 45)))
+    border { kind = .cut if isCut else .none end = at }
+}
+
+// Returns the letters between the parts, from the type of the content, such as
+// `multipart/form-data; boundary=x`.
+fn boundaryOf(kind String) Result<String, String> {
+    const value = readValue(kind) else reason {
+        return .Err(reason)
+    }
+    if value.word != "multipart/form-data" {
+        return .Err("the content is no form in parts")
+    }
+    const out = value.find("boundary") else {
+        return .Err("the type has no boundary")
+    }
+    const size = text.ByteLen(out)
+    if size == 0 || size > 70 || hasControls(octets.FromText(out)) {
+        return .Err("the boundary is not right")
+    }
+    .Ok(out)
+}
+
+// Starts to read a form. It takes the type of the content, as the head of the
+// request has it.
+fn NewReader(kind String) Result<Reader, String> {
+    const boundary = boundaryOf(kind) else reason {
+        return .Err(reason)
+    }
+    .Ok(Reader {
+        MostParts = 1000
+        MostHead = 16384
+        border = octets.FromText("\r\n--" + boundary)
+        // The first border has no line break before it.
+        waiting = octets.FromText("\r\n")
+        at = 0
+        place = .before
+        isStart = false
+        parts = 0
+    })
+}

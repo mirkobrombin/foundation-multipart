@@ -1,0 +1,85 @@
+package multipart
+
+import octets
+import std.bytes
+import std.text
+
+// Writes a form. What the functions return follows one another in the body of
+// the request.
+struct Writer {
+    boundary String
+
+    // Returns the type of the content, for the head of the request.
+    fn Type(self) String {
+        "multipart/form-data; boundary=" + text.Copy(self.boundary)
+    }
+
+    // Writes a field with a text.
+    fn Field(self, name String, value String) octets.Octets {
+        var out = self.head(name)
+        out.AddText("\r\n\r\n" + text.Copy(value) + "\r\n")
+        out
+    }
+
+    // Writes a small file. An empty type stands for any bytes.
+    fn File(
+        self,
+        name String,
+        fileName String,
+        kind String,
+        data octets.Octets
+    ) octets.Octets {
+        var out = self.StartFile(name, fileName, kind)
+        out.Add(data)
+        out.Add(self.EndFile())
+        out
+    }
+
+    // Writes what stands before the content of a file. The content follows, and
+    // then `EndFile`.
+    fn StartFile(
+        self,
+        name String,
+        fileName String,
+        kind String
+    ) octets.Octets {
+        var out = self.head(name)
+        out.AddText("; filename=\"" + escaped(fileName) + "\"\r\n")
+        const wanted = octets.FromText(kind)
+        out.AddText("Content-Type: ")
+        if wanted.IsEmpty() || hasControls(wanted) {
+            out.AddText("application/octet-stream")
+        } else {
+            out.Add(wanted)
+        }
+        out.AddText("\r\n\r\n")
+        out
+    }
+
+    // Writes what stands after the content of a file.
+    fn EndFile(self) octets.Octets {
+        octets.FromText("\r\n")
+    }
+
+    // Ends the form.
+    fn Finish(self) octets.Octets {
+        octets.FromText("--" + text.Copy(self.boundary) + "--\r\n")
+    }
+
+    fn head(self, name String) octets.Octets {
+        var out = octets.FromText("--" + text.Copy(self.boundary) + "\r\n")
+        out.AddText("Content-Disposition: form-data; name=\"")
+        out.AddText(escaped(name) + "\"")
+        out
+    }
+}
+
+// Starts a form. The letters between the parts are random, so that no content
+// can hold them.
+fn NewWriter() Writer {
+    const random = bytes.Random(24) else {
+        panic("no random bytes")
+    }
+    const boundary = octets.FromBytes(random).Hex()
+    Writer { boundary = "form-" + boundary }
+}
